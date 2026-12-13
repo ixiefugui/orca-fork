@@ -18,6 +18,7 @@ import type {
   StructuredAgentSessionHostDeps,
   StructuredAgentSessionHostSession
 } from './structured-agent-session-host-types'
+import type { StructuredAgentSessionConversations } from './structured-agent-session-conversations'
 import {
   readAgentJournalPage,
   type AgentReadJournalPage
@@ -38,7 +39,7 @@ import type { RemoteServerUpdateStoppedChat } from '../../../../shared/remote-ru
 
 type ReadContext = {
   deps: StructuredAgentSessionHostDeps
-  sessions: Map<string, StructuredAgentSessionHostSession>
+  sessions: StructuredAgentSessionConversations
   serialize: <T>(id: string, task: () => Promise<T>) => Promise<T>
   seal: (id: string) => void
   clientDelivery: Pick<
@@ -301,6 +302,9 @@ export function createStructuredAgentSessionConversationReads(context: () => Rea
     subscribeBackgroundWork: (
       fn: Parameters<StructuredAgentSessionClientDelivery['backgroundWork']['subscribe']>[0],
       id?: string
-    ) => context().clientDelivery.backgroundWork.subscribe(fn, id)
+    ) => context().clientDelivery.backgroundWork.subscribe(fn, id),
+    observeSettledTurns: (
+      ...args: Parameters<StructuredAgentSessionConversations['observeSettledTurns']>
+    ) => context().sessions.observeSettledTurns(...args)
   }
 }

@@ -23,9 +23,11 @@ import type { StructuredAgentSessionHost } from '../../../../native-chat/agent-s
 import { setStructuredAgentSessionHost } from '../../../../native-chat/agent-session-wire/host/structured-agent-session-registry'
 import {
   HOST_TEST_SESSION,
+  hostTestAttachParams,
   hostTestMessage,
   hostTestOperationId
 } from '../../../../native-chat/agent-session-wire/host/testing/structured-agent-session-host-test-data.test-fixture'
+import { readAgentAccountSwitchFrame } from '../../../../../shared/native-chat/transcript/notices/agent-account-switch-notice'
 import {
   createQueuedMessageTestRig,
   QUEUED_RIG_CALLER
@@ -41,7 +43,10 @@ const apiKeyStore = vi.hoisted((): { value: string | null } => ({
 
 vi.mock('../../../../antigravity/antigravity-chat-api-key', () => ({
   storeAntigravityChatApiKey: vi.fn(async (key: string) => {
-    apiKeyStore.value = key
+    const trimmed = key.trim()
+    const changed = apiKeyStore.value !== trimmed
+    apiKeyStore.value = trimmed
+    return changed
   }),
   clearAntigravityChatApiKey: vi.fn(async () => {
     apiKeyStore.value = null
@@ -109,6 +114,7 @@ type HarnessOptions = {
   auth: AntigravityChatAuthConfig
   apiKey?: string | null
   selectedAccountId?: string | null
+  selectedAccountEmail?: string
   beforeFlush?: () => Promise<void>
 }
 
@@ -120,7 +126,12 @@ async function openAntigravityRpcHarness(options: HarnessOptions) {
   if (options.selectedAccountId) {
     AGY_HOST_SELECTION.note({
       selectedAccountId: options.selectedAccountId,
-      accounts: [{ id: options.selectedAccountId, email: 'sample@example.invalid' }]
+      accounts: [
+        {
+          id: options.selectedAccountId,
+          email: options.selectedAccountEmail ?? 'sample@example.invalid'
+        }
+      ]
     })
   } else {
     AGY_HOST_SELECTION.note({ selectedAccountId: null, accounts: [] })
@@ -141,6 +152,7 @@ async function openAntigravityRpcHarness(options: HarnessOptions) {
   const agents: AcpScriptedAgent[] = []
   const children: FakeAcpChild[] = []
   const spawnedEnvs: Readonly<Record<string, string>>[] = []
+  let nextNativeSession = 0
   let getHost: (() => StructuredAgentSessionHost) | undefined
 
   const launch = async (input?: {
@@ -184,11 +196,25 @@ async function openAntigravityRpcHarness(options: HarnessOptions) {
     )
     agent.on('authenticate', (req) => agent.reply(req, {}))
     agent.on('session/new', (req) =>
-      agent.reply(req, { sessionId: NATIVE_SESSION, configOptions: modeConfigOptions() })
+      agent.reply(req, {
+        sessionId: `${NATIVE_SESSION}-${++nextNativeSession}`,
+        configOptions: modeConfigOptions()
+      })
     )
-    agent.on('session/resume', (req) =>
-      agent.reply(req, { sessionId: NATIVE_SESSION, configOptions: modeConfigOptions() })
-    )
+    agent.on('session/resume', (req) => {
+      const params = req.params
+      const resumed =
+        typeof params === 'object' &&
+        params !== null &&
+        'sessionId' in params &&
+        typeof params.sessionId === 'string'
+          ? params.sessionId
+          : NATIVE_SESSION
+      agent.reply(req, {
+        sessionId: resumed,
+        configOptions: modeConfigOptions()
+      })
+    })
     agent.on('session/set_config_option', (req) =>
       agent.reply(req, { configOptions: modeConfigOptions() })
     )
@@ -264,12 +290,35 @@ async function openAntigravityRpcHarness(options: HarnessOptions) {
     caller: { kind: 'local-cli' }
   }
 
-  const sendMessage = (text: string) => {
+  const attachSession = async (sessionId: string) => {
+    expect(
+      await rig.host.attach(
+        QUEUED_RIG_CALLER,
+        hostTestAttachParams(null, {
+          envelope: {
+            sessionId,
+            clientOperationId: hostTestOperationId(),
+            expectedRuntimeFence: null,
+            payloadFingerprint: '0'.repeat(64)
+          },
+          provider: 'antigravity',
+          agent: 'antigravity',
+          providerHandle: undefined,
+          accountHome: {
+            variable: 'GEMINI_HOME',
+            path: join(appDataDir, '.gemini')
+          }
+        })
+      )
+    ).toMatchObject({ ok: true })
+  }
+
+  const sendMessage = (text: string, sessionId = HOST_TEST_SESSION) => {
     const body: AgentJournalMessageItem = hostTestMessage(text)
     const clientOperationId = hostTestOperationId()
-    const fence = rig.store.getRecord(HOST_TEST_SESSION)!.lease.runtimeFence
+    const fence = rig.store.getRecord(sessionId)!.lease.runtimeFence
     const fields = { body: agentSessionMessagePayload(body) }
-    const sent = rig.envelope(fields, 'agentSession.send', clientOperationId, HOST_TEST_SESSION)
+    const sent = rig.envelope(fields, 'agentSession.send', clientOperationId, sessionId)
     return rig.host.send(QUEUED_RIG_CALLER, {
       envelope: { ...sent, expectedRuntimeFence: fence },
       ...fields,
@@ -286,8 +335,8 @@ async function openAntigravityRpcHarness(options: HarnessOptions) {
     return prompts()[promptIndex]!
   }
 
-  const turns = async (): Promise<AgentJournalTurnLifecycle[]> => {
-    const history = await rig.host.history({ sessionId: HOST_TEST_SESSION, direction: 'tail' })
+  const turns = async (sessionId = HOST_TEST_SESSION): Promise<AgentJournalTurnLifecycle[]> => {
+    const history = await rig.host.history({ sessionId, direction: 'tail' })
     if (!history.ok) {
       throw new Error('history refused')
     }
@@ -297,15 +346,31 @@ async function openAntigravityRpcHarness(options: HarnessOptions) {
     })
   }
 
+  const switchNotes = async (sessionId = HOST_TEST_SESSION) => {
+    const history = await rig.host.history({ sessionId, direction: 'tail' })
+    if (!history.ok) {
+      throw new Error('history refused')
+    }
+    return history.page.items.flatMap((item) => {
+      if (item.body.kind !== 'status') {
+        return []
+      }
+      const notice = readAgentAccountSwitchFrame(item.body.providerFrame)
+      return notice ? [{ text: item.body.text, notice }] : []
+    })
+  }
+
   return {
     rig,
     agents,
     children,
     spawnedEnvs,
     rpcContext,
+    attachSession,
     sendMessage,
     waitForPrompt,
-    turns
+    turns,
+    switchNotes
   }
 }
 
@@ -328,10 +393,17 @@ describe('Antigravity key and auth changes let busy chats finish', () => {
     expect(chat.children[0]?.closed).toBe(false)
     expect(chat.agents[0]?.frames.filter((frame) => frame.method === CANCEL)).toHaveLength(0)
     expect(await chat.turns()).toMatchObject([{ state: 'running' }])
+    expect(await chat.switchNotes()).toEqual([
+      {
+        text: 'Finishing this turn on your previous Gemini API key. Your next message uses your new Gemini API key.',
+        notice: { from: 'your previous Gemini API key', to: 'your new Gemini API key' }
+      }
+    ])
 
     chat.agents[0]!.reply(firstPrompt, { stopReason: 'end_turn' })
     await eventually(async () => {
       expect(await chat.turns()).toMatchObject([{ state: 'completed', outcome: 'success' }])
+      expect(await chat.switchNotes()).toEqual([])
     })
 
     expect(await chat.sendMessage('Second task.')).toMatchObject({ ok: true })
@@ -375,10 +447,17 @@ describe('Antigravity key and auth changes let busy chats finish', () => {
 
     expect(chat.children[0]?.closed).toBe(false)
     expect(chat.agents[0]?.frames.filter((frame) => frame.method === CANCEL)).toHaveLength(0)
+    expect(await chat.switchNotes()).toEqual([
+      {
+        text: 'Finishing this turn on your Gemini API key. Your next message uses no Gemini API key.',
+        notice: { from: 'your Gemini API key', to: 'no Gemini API key' }
+      }
+    ])
 
     chat.agents[0]!.reply(firstPrompt, { stopReason: 'end_turn' })
     await eventually(async () => {
       expect(await chat.turns()).toMatchObject([{ state: 'completed', outcome: 'success' }])
+      expect(await chat.switchNotes()).toEqual([])
     })
 
     expect(await chat.sendMessage('Second task.')).toMatchObject({ ok: true })
@@ -430,10 +509,17 @@ describe('Antigravity key and auth changes let busy chats finish', () => {
     }
     await expect(applying).resolves.toEqual({ method: 'gemini-api-key' })
     expect(chat.children[0]?.closed).toBe(false)
+    expect(await chat.switchNotes()).toEqual([
+      {
+        text: 'Finishing this turn on Google sign-in. Your next message uses your Gemini API key.',
+        notice: { from: 'Google sign-in', to: 'your Gemini API key' }
+      }
+    ])
 
     chat.agents[0]!.reply(firstPrompt, { stopReason: 'end_turn' })
     await eventually(async () => {
       expect(await chat.turns()).toMatchObject([{ state: 'completed', outcome: 'success' }])
+      expect(await chat.switchNotes()).toEqual([])
     })
 
     expect(await chat.sendMessage('Second task.')).toMatchObject({ ok: true })
@@ -468,6 +554,7 @@ describe('Antigravity key and auth changes let busy chats finish', () => {
     expect(chat.children[0]?.closed).toBe(true)
     expect(chat.rig.store.getRecord(HOST_TEST_SESSION)?.lease.claimStatus).toBe('released')
     expect(chat.rig.store.getRecord(HOST_TEST_SESSION)?.lease.deathEvidence?.evictedIdle).toBe(true)
+    expect(await chat.switchNotes()).toEqual([])
 
     expect(await chat.sendMessage('Idle check 2.')).toMatchObject({ ok: true })
     const secondPrompt = await chat.waitForPrompt(1)
@@ -484,6 +571,7 @@ describe('Antigravity key and auth changes let busy chats finish', () => {
     expect(chat.children[1]?.closed).toBe(true)
     expect(chat.rig.store.getRecord(HOST_TEST_SESSION)?.lease.claimStatus).toBe('released')
     expect(chat.rig.store.getRecord(HOST_TEST_SESSION)?.lease.deathEvidence?.evictedIdle).toBe(true)
+    expect(await chat.switchNotes()).toEqual([])
   })
 
   it('leaves Antigravity chats untouched when saving a Gemini API key under a non-key auth method', async () => {
@@ -510,6 +598,121 @@ describe('Antigravity key and auth changes let busy chats finish', () => {
       expect(await chat.turns()).toHaveLength(2)
     })
     expect(chat.agents).toHaveLength(1)
+    expect(await chat.switchNotes()).toEqual([])
+  })
+
+  it('posts the switch note only on the busy chat, revises it on follow-up switches, and clears it at turn end', async () => {
+    const IDLE_SESSION = 'session-idle-antigravity'
+    const chat = await openAntigravityRpcHarness({
+      auth: { method: 'oauth-personal' },
+      selectedAccountId: 'sample-account-1',
+      selectedAccountEmail: 'alex@example.invalid'
+    })
+    await chat.attachSession(IDLE_SESSION)
+
+    // Bring the second chat to an idle state after completing a turn.
+    expect(await chat.sendMessage('Idle task.', IDLE_SESSION)).toMatchObject({ ok: true })
+    const idlePrompt = await chat.waitForPrompt(1)
+    chat.agents[1]!.reply(idlePrompt, { stopReason: 'end_turn' })
+    await eventually(async () => {
+      expect(await chat.turns(IDLE_SESSION)).toMatchObject([
+        { state: 'completed', outcome: 'success' }
+      ])
+    })
+
+    // Start a running turn on the first chat, with a live subscriber attached.
+    const liveSwitchTexts: string[] = []
+    let liveTombstoned = false
+    const unsubscribe = await chat.rig.host.subscribe({
+      id: 'pane-busy',
+      sessionId: HOST_TEST_SESSION,
+      emit: (event) => {
+        if (event.type !== 'batch') {
+          return
+        }
+        for (const item of event.batch.items) {
+          if (item.body.kind === 'status' && readAgentAccountSwitchFrame(item.body.providerFrame)) {
+            liveSwitchTexts.push(item.body.text)
+          }
+        }
+        if (event.batch.removedItemIds.some((itemId) => itemId.includes('account-switch'))) {
+          liveTombstoned = true
+        }
+      }
+    })
+    disposals.push(unsubscribe)
+    expect(await chat.sendMessage('Busy task.', HOST_TEST_SESSION)).toMatchObject({ ok: true })
+    const busyPrompt = await chat.waitForPrompt(0)
+    await eventually(async () => {
+      expect(await chat.turns(HOST_TEST_SESSION)).toMatchObject([{ state: 'running' }])
+    })
+
+    await applyChatAuthMethod.handler({ method: 'gemini-api-key' }, chat.rpcContext)
+
+    // Idle chat was evicted without a note; busy chat keeps its turn and shows the email -> key note.
+    expect(chat.children[1]?.closed).toBe(true)
+    expect(chat.children[0]?.closed).toBe(false)
+    expect(await chat.switchNotes(IDLE_SESSION)).toEqual([])
+    expect(await chat.switchNotes(HOST_TEST_SESSION)).toEqual([
+      {
+        text: 'Finishing this turn on alex@example.invalid. Your next message uses your Gemini API key.',
+        notice: { from: 'alex@example.invalid', to: 'your Gemini API key' }
+      }
+    ])
+    await eventually(() =>
+      expect(liveSwitchTexts).toContain(
+        'Finishing this turn on alex@example.invalid. Your next message uses your Gemini API key.'
+      )
+    )
+
+    // A second switch during the same turn revises the single note in place, keeping the original `from`.
+    await applyChatAuthMethod.handler({ method: 'agent-platform' }, chat.rpcContext)
+    expect(await chat.switchNotes(HOST_TEST_SESSION)).toEqual([
+      {
+        text: 'Finishing this turn on alex@example.invalid. Your next message uses Google Agent Platform.',
+        notice: { from: 'alex@example.invalid', to: 'Google Agent Platform' }
+      }
+    ])
+    await eventually(() =>
+      expect(liveSwitchTexts).toContain(
+        'Finishing this turn on alex@example.invalid. Your next message uses Google Agent Platform.'
+      )
+    )
+
+    // Completing the turn clears the note automatically and delivers the tombstone live.
+    chat.agents[0]!.reply(busyPrompt, { stopReason: 'end_turn' })
+    await eventually(async () => {
+      expect(await chat.turns(HOST_TEST_SESSION)).toMatchObject([
+        { state: 'completed', outcome: 'success' }
+      ])
+      expect(await chat.switchNotes(HOST_TEST_SESSION)).toEqual([])
+      expect(liveTombstoned).toBe(true)
+    })
+  })
+
+  it('does not post a note when saving an unchanged Gemini API key or clearing when no key is saved', async () => {
+    const chat = await openAntigravityRpcHarness({
+      auth: { method: 'gemini-api-key' },
+      apiKey: 'sample-key-same'
+    })
+
+    expect(await chat.sendMessage('Busy key task.')).toMatchObject({ ok: true })
+    const firstPrompt = await chat.waitForPrompt(0)
+    await eventually(async () => {
+      expect(await chat.turns()).toMatchObject([{ state: 'running' }])
+    })
+
+    await saveApiKeyMethod.handler({ apiKey: 'sample-key-same' }, chat.rpcContext)
+    expect(await chat.switchNotes()).toEqual([])
+
+    apiKeyStore.value = null
+    await clearApiKeyMethod.handler(undefined, chat.rpcContext)
+    expect(await chat.switchNotes()).toEqual([])
+
+    chat.agents[0]!.reply(firstPrompt, { stopReason: 'end_turn' })
+    await eventually(async () => {
+      expect(await chat.turns()).toMatchObject([{ state: 'completed', outcome: 'success' }])
+    })
   })
 
   it('does not relaunch a Google-account chat when the Google-account switch is stuck, while keyless chats still relaunch', async () => {

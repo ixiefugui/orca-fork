@@ -27,10 +27,15 @@ export function readAntigravityChatAuthConfig(store: AuthStore): AntigravityChat
 export function applyAntigravityChatAuthConfig(
   store: AuthStore,
   value: unknown,
-  releaseIdleChats: () => Promise<void>
+  releaseIdleChats: () => Promise<void>,
+  onApplied?: (change: {
+    previous: AntigravityChatAuthConfig | null
+    next: AntigravityChatAuthConfig
+  }) => Promise<void> | void
 ): Promise<AntigravityChatAuthConfig> {
   const next = { ...resolveAntigravityChatAuthConfig(value) }
   const read = ANTIGRAVITY_LAUNCH_GATE.enter(undefined)
+  let previousConfig: AntigravityChatAuthConfig | null = null
   let unchanged: boolean
   try {
     // A malformed saved choice must still be repairable from Account settings.
@@ -39,6 +44,7 @@ export function applyAntigravityChatAuthConfig(
     const previous = AntigravityChatAuthConfigSchema.safeParse(
       value === undefined ? { method: 'oauth-personal' } : value
     )
+    previousConfig = previous.success ? previous.data : null
     unchanged = previous.success && JSON.stringify(previous.data) === JSON.stringify(next)
   } finally {
     read.leave()
@@ -76,5 +82,8 @@ export function applyAntigravityChatAuthConfig(
       })
     },
     { stopRetained: false }
-  )
+  ).then(async (applied) => {
+    await onApplied?.({ previous: previousConfig, next: applied })
+    return applied
+  })
 }

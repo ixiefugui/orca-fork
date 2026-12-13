@@ -6,6 +6,7 @@ import { cancelUnreadResponseBody } from '../lib/unread-response-body'
 import {
   clearAntigravityChatApiKey,
   hasAntigravityChatApiKey,
+  readAntigravityChatApiKey,
   saveAntigravityChatApiKey
 } from './antigravity-chat-api-key-store'
 import { envHasGeminiApiKey } from './antigravity-chat-credential'
@@ -37,9 +38,15 @@ export async function readAntigravityChatApiKeyStatus(
   return { saved, inEnvironment: envHasGeminiApiKey(env) }
 }
 
-export async function storeAntigravityChatApiKey(apiKey: string): Promise<void> {
-  await assertGoogleAcceptsKey(apiKey.trim())
-  await saveAntigravityChatApiKey(apiKey)
+export async function storeAntigravityChatApiKey(apiKey: string): Promise<boolean> {
+  const trimmed = apiKey.trim()
+  await assertGoogleAcceptsKey(trimmed)
+  const previous = await readAntigravityChatApiKey()
+  if (previous === trimmed) {
+    return false
+  }
+  await saveAntigravityChatApiKey(trimmed)
+  return true
 }
 
 export { clearAntigravityChatApiKey }

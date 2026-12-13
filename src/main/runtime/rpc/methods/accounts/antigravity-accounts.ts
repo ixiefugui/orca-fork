@@ -19,7 +19,6 @@ import { antigravityAccountRenameMethod } from './antigravity-account-rename'
 import { antigravityAccountReorderMethod } from './antigravity-account-reorder'
 import { bindStructuredAgentSessionStream } from '../structured-sessions/subscriptions/structured-agent-session-status-stream'
 import { resolveHostStructuredAgentLaunchEnvironment } from '../../../agent-session/launch/structured-agent-launch-support'
-import * as chatStop from '../../../agent-session/lifecycle/structured-agent-chat-stop'
 import * as chatAuth from '../../../../antigravity/antigravity-chat-auth-settings'
 import * as chatApiKey from '../../../../antigravity/antigravity-chat-api-key'
 import { detectAntigravityChatAuth } from '../../../../antigravity/antigravity-chat-auth-detect'
@@ -30,10 +29,6 @@ import { ANTIGRAVITY_LOGIN_METHODS } from './antigravity-login-methods'
 import { agyGoogleSignInEnv } from '../../../../antigravity/antigravity-chat-credential'
 
 const releaseIdleAuthChats = () => chatBackend.releaseIdleAntigravityChats('auth settings')
-const restartIdleKeyChats = (runtime: OrcaRuntimeService): Promise<void> =>
-  chatRoute.savedChatAuthUsesGeminiApiKey(runtime.requireStore().getSettings().antigravityChatAuth)
-    ? chatBackend.releaseIdleAntigravityChats('key')
-    : Promise.resolve()
 const chatLaunchEnv = (runtime: OrcaRuntimeService) => () =>
   resolveHostStructuredAgentLaunchEnvironment('antigravity', runtime.requireStore().getSettings())
 const apiKeyStatus = (runtime: OrcaRuntimeService) =>
@@ -49,7 +44,6 @@ function detectChatAuth(runtime: OrcaRuntimeService) {
     config: () => chatAuth.readAntigravityChatAuthConfig(runtime.requireStore()),
     launchEnv,
     apiKeyStatus: () => chatApiKey.readAntigravityChatApiKeyStatus(launchEnv),
-    liveChats: () => chatStop.countStructuredAgentChats('antigravity'),
     agyVersion: readyAntigravityHostAcpVersion,
     agySignedOut: chatRoute.lastAntigravityAgySignedOut
   })
@@ -136,10 +130,12 @@ const accountsAnswer =
 
 async function applyApiKeyChange(
   runtime: OrcaRuntimeService,
-  mutate: () => Promise<void>,
+  mutate: () => Promise<boolean | void>,
   saved: boolean
 ): Promise<ReturnType<typeof apiKeyStatus>> {
-  await mutate()
+  const before = await apiKeyStatus(runtime)
+  const mutated = await mutate()
+  const changed = saved ? mutated !== false : before.saved
   chatRoute.onAntigravityChatApiKeyChanged()
   agentModelCatalogStore.expireAgent('antigravity')
   const current = antigravityChatSignIn.get().value
@@ -149,8 +145,14 @@ async function applyApiKeyChange(
   } else {
     antigravityChatSignIn.set({ ...current, invalidation: (current.invalidation ?? 0) + 1 })
   }
-  await restartIdleKeyChats(runtime)
-  return apiKeyStatus(runtime)
+  const after = await apiKeyStatus(runtime)
+  const usesKey = chatRoute.savedChatAuthUsesGeminiApiKey(
+    runtime.requireStore().getSettings().antigravityChatAuth
+  )
+  if (changed && usesKey) {
+    await chatBackend.applyAntigravityKeyChatUpdate({ saved, before, after })
+  }
+  return after
 }
 
 export const ANTIGRAVITY_ACCOUNT_METHODS = [
@@ -293,7 +295,8 @@ export const ANTIGRAVITY_ACCOUNT_METHODS = [
       chatAuth.applyAntigravityChatAuthConfig(
         ctx.runtime.requireStore(),
         config,
-        releaseIdleAuthChats
+        releaseIdleAuthChats,
+        chatBackend.noteBusyAntigravityChatsAuthChange
       )
   }),
   defineMethod({
